@@ -370,12 +370,17 @@ with tab1:
                     st.warning("Please provide text before generating.")
                 else:
                     status = st.empty()
-                    progress = st.progress(0)
+                    progress = st.progress(0, text="Starting audio generation: 0%")
                     start_time = time.time()
+                    status.info(
+                        "⏳ Generation started. Preparing your text and connecting to Microsoft Edge TTS..."
+                    )
+                    st.caption("The request is running. Please keep this page open until the audio is ready.")
                     try:
                         quick_last_percent = [0]
 
                         def update_quick_progress(percent):
+                            status.info("🔊 Microsoft Edge TTS is generating your audio. Audio data is being received...")
                             quick_last_percent[0] = advance_progress(
                                 progress, percent, quick_last_percent[0], "Generating audio"
                             )
@@ -456,9 +461,13 @@ with tab2:
             default_voice = next(iter(char_configs.values()))
             dialogue_segments = []
             status = st.empty()
-            progress = st.progress(0)
+            progress = st.progress(0, text="Starting dialogue generation: 0%")
             dialogue_last_percent = [0]
             start_time = time.time()
+            status.info(
+                f"⏳ Dialogue generation started. Preparing {len(lines)} dialogue line(s) and connecting to Microsoft Edge TTS..."
+            )
+            st.caption("The request is running. Keep this page open while each character's line is generated.")
             try:
                 async def build_dialogue():
                     final_audio = AudioSegment.empty()
@@ -483,6 +492,9 @@ with tab2:
 
                         def on_dialogue_percent(line_percent):
                             nonlocal last_dialogue_percent
+                            status.info(
+                                f"🔊 Generating dialogue: receiving audio for line {line_index}/{total_lines}..."
+                            )
                             estimated_done = words_before_line + (line_word_count * line_percent / 100)
                             overall_percent = min(99, int(estimated_done * 100 / total_words))
                             if overall_percent > last_dialogue_percent:
@@ -565,14 +577,21 @@ with tab3:
             if clean_pdf:
                 source_text = re.sub(r"(?<!\n)\n(?!\n)", " ", source_text)
             status = st.empty()
-            progress = st.progress(0)
+            progress = st.progress(0, text="Starting audiobook production: 0%")
             audiobook_last_percent = [0]
             start_time = time.time()
+            status.info(
+                "⏳ Audiobook production started. Preparing the complete text and connecting to Microsoft Edge TTS..."
+            )
+            st.caption("The full-text request is running. Long text may take time before the first audio data arrives.")
             try:
                 if not source_text.strip():
                     raise ValueError("No readable text remained after text cleanup.")
 
                 def update_audiobook_progress(percent):
+                    status.info(
+                        "🔊 Microsoft Edge TTS is generating the audiobook. Audio data is being received..."
+                    )
                     audiobook_last_percent[0] = advance_progress(
                         progress, percent, audiobook_last_percent[0], "Generating audiobook"
                     )
