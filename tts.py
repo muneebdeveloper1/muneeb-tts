@@ -31,7 +31,7 @@ with col1:
         st.write("🎙️")
 with col2:
     st.title("WordWave Studio")
-    st.caption("Professional Audiobook & Text-to-Speech Pipeline")
+    st.caption("Professional Full-Text Audiobook & Text-to-Speech Pipeline")
 
 # ===========================================================
 # CONFIGURATION
@@ -77,169 +77,67 @@ def extract_text(uploaded_file):
     return ""
 
 
-def split_text_safely(text, max_chars=MAX_CHARS_PER_REQUEST):
-    """Split text into manageable chunks, preferring paragraph/sentence/word boundaries."""
+# ===========================================================
+# EDGE TTS ENGINE — ONE FULL-TEXT REQUEST PER VOICE
+# ===========================================================
+async def synthesize_single_request(
+    text, voice, rate="+0%", pitch="+0Hz", progress_callback=None
+):
+    """
+    Send the complete text to Edge TTS in ONE synthesis session.
+    No manual text chunking, audio splitting, or retry requests are used.
+
+    WordBoundary events are collected from the same stream, so the
+    Audiobook Studio can still create word-by-word SRT subtitles.
+    """
     text = (text or "").strip()
     if not text:
-        return []
-
-    # Keep paragraph boundaries where possible, but do not let one paragraph become huge.
-    units = re.split(r"\n+|(?<=[.!?。！？؟])\s+", text)
-    chunks = []
-    current = ""
-
-    for unit in units:
-        unit = unit.strip()
-        if not unit:
-            continue
-
-        # Split a single oversized sentence at word boundaries.
-        while len(unit) > max_chars:
-            cut = unit.rfind(" ", 0, max_chars + 1)
-            if cut < 1:
-                cut = max_chars
-            piece = unit[:cut].strip()
-            if piece:
-                if current:
-                    chunks.append(current)
-                    current = ""
-                chunks.append(piece)
-            unit = unit[cut:].strip()
-
-        if not unit:
-            continue
-
-        candidate = f"{current} {unit}".strip() if current else unit
-        if len(candidate) <= max_chars:
-            current = candidate
-        else:
-            if current:
-                chunks.append(current)
-            current = unit
-
-    if current:
-        chunks.append(current)
-    return chunks
-
-
-# ===========================================================
-# EDGE TTS ENGINE (CHUNKING AND RETRIES RUN SILENTLY IN BACKGROUND)
-# ===========================================================
-async def synthesize_one_chunk(
-    text, voice, rate="+0%", pitch="+0Hz", word_timings=None,
-    word_progress_callback=None
-):
-    """One Edge TTS request; optionally retain word timings and report real word progress."""
-    communicate = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
-    audio_buffer = bytearray()
-
-    async for message in communicate.stream():
-        if message.get("type") == "audio":
-            audio_buffer.extend(message.get("data", b""))
-        elif message.get("type") == "WordBoundary":
-            # Edge TTS timestamps are in 100-nanosecond ticks.
-            if word_timings is not None:
-                word_timings.append({
-                    "text": message.get("text", ""),
-                    "offset_ms": int(message.get("offset", 0) / 10000),
-                    "duration_ms": int(message.get("duration", 0) / 10000),
-                })
-            if word_progress_callback is not None:
-                word_progress_callback(message.get("text", ""))
-
-    if not audio_buffer:
-        raise RuntimeError("No audio data was received from Edge TTS for this text chunk.")
-
-    # MP3 decoding is performed once during audio merging to avoid duplicate work.
-    return bytes(audio_buffer)
-
-
-async def synthesize_with_retry(
-    text, voice, rate="+0%", pitch="+0Hz", chunk_label="chunk", word_timings=None,
-    word_progress_callback=None
-):
-    """Retry an individual text chunk and report the exact failed chunk."""
-    last_error = None
-    for attempt in range(1, MAX_RETRIES + 1):
-        attempt_timings = [] if word_timings is not None else None
-        try:
-            audio_result = await synthesize_one_chunk(
-                text, voice, rate, pitch, attempt_timings, word_progress_callback
-            )
-            if word_timings is not None and attempt_timings:
-                word_timings.extend(attempt_timings)
-            return audio_result
-        except Exception as error:
-            last_error = error
-            if attempt < MAX_RETRIES:
-                wait_seconds = RETRY_BASE_SECONDS ** attempt
-                await asyncio.sleep(wait_seconds)
-
-    raise RuntimeError(
-        f"Audio generation failed in {chunk_label} after {MAX_RETRIES} attempts. "
-        f"Original error: {type(last_error).__name__}: {last_error}"
-    ) from last_error
-
-
-async def generate_audio_chunks_async(
-    text, voice, rate="+0%", pitch="+0Hz", progress_callback=None,
-    max_chars=MAX_CHARS_PER_REQUEST, pause_seconds=REQUEST_PAUSE_SECONDS
-):
-    """External chunking, retries, MP3 decoding, and safe audio concatenation."""
-    text_chunks = split_text_safely(text, max_chars=max_chars)
-    if not text_chunks:
         raise ValueError("There is no readable text to synthesize.")
 
-    combined = AudioSegment.empty()
-    total = len(text_chunks)
-    total_words = max(1, len(re.findall(r"\S+", text)))
+    communicate = edge_tts.Communicate(
+        text=text,
+        voice=voice,
+        rate=rate,
+        pitch=pitch
+    )
+
+    audio_buffer = bytearray()
+    word_timings = []
+    total_words = max(1, len(re.findall(r"\\S+", text)))
     completed_words = 0
     last_percent = 0
 
-    def publish_progress(done_words):
-        nonlocal last_percent
-        percent = min(99, int(done_words * 100 / total_words))
-        if progress_callback and percent > last_percent:
-            last_percent = percent
-            progress_callback(percent)
+    # This is one full-text Edge TTS stream/request.
+    async for message in communicate.stream():
+        message_type = message.get("type")
 
-    for index, text_chunk in enumerate(text_chunks, start=1):
-        chunk_words = max(0, len(re.findall(r"\S+", text_chunk)))
-        chunk_boundary_words = 0
+        if message_type == "audio":
+            audio_buffer.extend(message.get("data", b""))
 
-        def on_word_boundary(_word):
-            nonlocal chunk_boundary_words
-            chunk_boundary_words += 1
-            # Word events provide finer progress when the service emits them.
-            publish_progress(completed_words + min(chunk_boundary_words, chunk_words))
+        elif message_type == "WordBoundary":
+            offset_ms = int(message.get("offset", 0) / 10000)
+            duration_ms = int(message.get("duration", 0) / 10000)
+            word_timings.append({
+                "text": message.get("text", ""),
+                "offset_ms": offset_ms,
+                "duration_ms": duration_ms
+            })
 
-        chunk_bytes = await synthesize_with_retry(
-            text_chunk,
-            voice,
-            rate,
-            pitch,
-            chunk_label=f"Text chunk {index}/{total}",
-            word_progress_callback=on_word_boundary
+            completed_words += 1
+            percent = min(99, int(completed_words * 100 / total_words))
+            if progress_callback and percent > last_percent:
+                last_percent = percent
+                progress_callback(percent)
+
+    if not audio_buffer:
+        raise RuntimeError(
+            "Edge TTS returned no audio. The full-text request did not produce audio."
         )
-        segment = AudioSegment.from_file(io.BytesIO(chunk_bytes), format="mp3")
-        combined += segment
 
-        # Reliable fallback: count the whole chunk only after its audio succeeds.
-        completed_words += chunk_words
-        publish_progress(completed_words)
+    if progress_callback:
+        progress_callback(100)
 
-        if index < total and pause_seconds > 0:
-            await asyncio.sleep(pause_seconds)
-
-    if len(combined) == 0:
-        raise RuntimeError("All requests completed but the combined audio is empty.")
-
-    output = io.BytesIO()
-    combined.export(output, format="mp3", bitrate="192k")
-    result = output.getvalue()
-    if not result:
-        raise RuntimeError("MP3 export completed but produced an empty file.")
-    return result, total
+    return bytes(audio_buffer), word_timings
 
 
 def show_generation_error(title, error):
@@ -425,8 +323,8 @@ with tab1:
                         def update_quick_progress(percent):
                             progress.progress(percent, text=f"{percent}%")
 
-                        audio_bytes, chunk_count = asyncio.run(
-                            generate_audio_chunks_async(
+                        audio_bytes, _word_timings = asyncio.run(
+                            synthesize_single_request(
                                 text_to_speak,
                                 selected_voice_t1,
                                 f"{speed_t1:+d}%",
@@ -531,9 +429,10 @@ with tab2:
                                 last_dialogue_percent = overall_percent
                                 progress.progress(overall_percent, text=f"{overall_percent}%")
 
-                        line_audio_bytes, _ = await generate_audio_chunks_async(
-                            spoken_text, voice, progress_callback=on_dialogue_percent,
-                            pause_seconds=0
+                        line_audio_bytes, _line_word_timings = await synthesize_single_request(
+                            spoken_text,
+                            voice,
+                            progress_callback=on_dialogue_percent
                         )
                         words_before_line += line_word_count
                         line_segment = AudioSegment.from_file(
@@ -586,7 +485,7 @@ with tab3:
         music_file = st.file_uploader("Upload Background Music (Optional MP3)", type=["mp3"], key="ab_music")
         music_volume = st.slider("Music Volume Reduction (dB)", -30, -5, -15)
         clean_pdf = st.checkbox("Remove PDF line breaks (fixes weird pausing)", value=True)
-        st.caption("Edge TTS word timings are retained temporarily in memory. No SRT is created unless you request it after audio generation.")
+        st.caption("The complete audiobook is sent in one Edge TTS request. Word timings are retained for optional SRT creation.")
 
     if st.button("🏭 Start Audiobook Production", use_container_width=True, type="primary"):
         if not studio_text.strip():
@@ -604,83 +503,58 @@ with tab3:
             progress = st.progress(0)
             start_time = time.time()
             try:
-                text_chunks = split_text_safely(source_text)
-                if not text_chunks:
+                if not source_text.strip():
                     raise ValueError("No readable text remained after text cleanup.")
 
-                async def build_audiobook():
-                    combined = AudioSegment.empty()
-                    total = len(text_chunks)
-                    cumulative_audio_ms = 0
-                    all_word_timings = []
-                    total_words = max(1, len(re.findall(r"\S+", source_text)))
-                    completed_words = 0
-                    last_percent = 0
+                def update_audiobook_progress(percent):
+                    progress.progress(percent, text=f"{percent}%")
 
-                    def publish_audiobook_progress(done_words):
-                        nonlocal last_percent
-                        percent = min(99, int(done_words * 100 / total_words))
-                        if percent > last_percent:
-                            last_percent = percent
-                            progress.progress(percent, text=f"{percent}%")
+                # One Edge TTS request for the complete audiobook text.
+                audiobook_audio_bytes, raw_word_timings = asyncio.run(
+                    synthesize_single_request(
+                        source_text,
+                        audiobook_voice,
+                        progress_callback=update_audiobook_progress
+                    )
+                )
 
-                    for chunk_index, text_chunk in enumerate(text_chunks, start=1):
-                        chunk_word_count = max(0, len(re.findall(r"\S+", text_chunk)))
-                        chunk_boundary_words = 0
-                        chunk_word_timings = []
+                combined = AudioSegment.from_file(
+                    io.BytesIO(audiobook_audio_bytes),
+                    format="mp3"
+                )
 
-                        def on_audiobook_word(_word):
-                            nonlocal chunk_boundary_words
-                            chunk_boundary_words += 1
-                            publish_audiobook_progress(
-                                completed_words + min(chunk_boundary_words, chunk_word_count)
-                            )
-                        chunk_bytes = await synthesize_with_retry(
-                            text_chunk,
-                            audiobook_voice,
-                            chunk_label=f"Audiobook chunk {chunk_index}/{total}",
-                            word_timings=chunk_word_timings,
-                            word_progress_callback=on_audiobook_word
-                        )
-                        segment = AudioSegment.from_file(io.BytesIO(chunk_bytes), format="mp3")
+                if len(combined) == 0:
+                    raise RuntimeError("Audiobook synthesis returned an empty audio track.")
 
-                        # Edge TTS timestamps are relative to each request; shift them
-                        # onto the continuous audiobook timeline before storing.
-                        for timing in chunk_word_timings:
-                            all_word_timings.append({
-                                "text": timing["text"],
-                                "start_ms": cumulative_audio_ms + timing["offset_ms"],
-                                "end_ms": cumulative_audio_ms + timing["offset_ms"] + max(1, timing["duration_ms"]),
-                            })
+                # WordBoundary timestamps already refer to the full audiobook timeline.
+                word_timings_for_session = [
+                    {
+                        "text": item["text"],
+                        "start_ms": item["offset_ms"],
+                        "end_ms": item["offset_ms"] + max(1, item["duration_ms"])
+                    }
+                    for item in raw_word_timings
+                ]
 
-                        combined += segment
-                        cumulative_audio_ms += len(segment)
-                        # Fallback progress update after each successfully synthesized chunk.
-                        completed_words += chunk_word_count
-                        publish_audiobook_progress(completed_words)
-                        if chunk_index < total:
-                            await asyncio.sleep(REQUEST_PAUSE_SECONDS)
+                if music_file is not None:
+                    music_file.seek(0)
+                    music = AudioSegment.from_file(music_file, format="mp3")
+                    if len(music) == 0:
+                        raise ValueError("The uploaded background music file is empty or unreadable.")
+                    music = music - abs(music_volume)
+                    if len(music) < len(combined):
+                        repeats = (len(combined) // len(music)) + 1
+                        music = music * repeats
+                    music = music[:len(combined)]
+                    combined = combined.overlay(music)
 
-                    if len(combined) == 0:
-                        raise RuntimeError("Audiobook synthesis returned an empty audio track.")
+                output = io.BytesIO()
+                combined.export(output, format="mp3", bitrate="192k")
+                final_bytes = output.getvalue()
+                if not final_bytes:
+                    raise RuntimeError("MP3 export completed but produced an empty file.")
 
-                    if music_file is not None:
-                        music_file.seek(0)
-                        music = AudioSegment.from_file(music_file, format="mp3")
-                        if len(music) == 0:
-                            raise ValueError("The uploaded background music file is empty or unreadable.")
-                        music = music - abs(music_volume)
-                        if len(music) < len(combined):
-                            repeats = (len(combined) // len(music)) + 1
-                            music = music * repeats
-                        music = music[:len(combined)]
-                        combined = combined.overlay(music)
-
-                    output = io.BytesIO()
-                    combined.export(output, format="mp3", bitrate="192k")
-                    return output.getvalue(), total, len(combined), all_word_timings
-
-                final_bytes, total_chunks, duration_ms, word_timings_for_session = asyncio.run(build_audiobook())
+                duration_ms = len(combined)
                 progress.progress(100, text="100%")
                 status.success("Audiobook created successfully.")
                 st.caption(
@@ -693,8 +567,7 @@ with tab3:
                     "WordWave_Audiobook.mp3", "audio/mpeg", use_container_width=True
                 )
 
-                # Temporary session-memory cache only. No SRT formatting/file work
-                # is performed during audio synthesis.
+                # Timing data is held in Streamlit session memory for optional SRT creation.
                 st.session_state["ab_word_timings"] = word_timings_for_session
                 st.session_state["ab_audio_duration_ms"] = duration_ms
                 st.session_state["ab_audio_ready"] = True
@@ -712,7 +585,7 @@ with tab3:
     if st.session_state.get("ab_audio_ready"):
         st.divider()
         st.markdown("#### Optional word-by-word subtitles")
-        st.caption("Uses Edge TTS word-boundary timestamps retained temporarily during synthesis. No SRT is created during audio generation.")
+        st.caption("Uses Uses word-boundary timestamps from the single full-text Edge TTS request.")
         if st.button("📝 Create word-by-word SRT", key="create_word_srt"):
             saved_timings = st.session_state.get("ab_word_timings", [])
             if not saved_timings:
@@ -753,4 +626,3 @@ with tab3:
                     )
                 else:
                     st.error("No usable word-boundary timing entries were returned by Edge TTS.")
-
