@@ -115,11 +115,13 @@ async def synthesize_single_request(
     text, voice, rate="+0%", pitch="+0Hz", progress_callback=None
 ):
     """
-    Send the complete text to Edge TTS in ONE synthesis session.
-    No manual text chunking, audio splitting, or retry requests are used.
+    Send the complete text through one Edge TTS Communicate session.
 
-    WordBoundary events are collected from the same stream, so the
-    Audiobook Studio can still create word-by-word SRT subtitles.
+    edge-tts 7.4.1+ retries premature Microsoft WebSocket closures
+    automatically when no audio has yet been received. WordBoundary
+    metadata is explicitly enabled and collected for the Audiobook SRT.
+    The package handles its own internal protocol text chunks; this app
+    does not manually split the user's text into separate synthesis jobs.
     """
     text = (text or "").strip()
     if not text:
@@ -129,7 +131,10 @@ async def synthesize_single_request(
         text=text,
         voice=voice,
         rate=rate,
-        pitch=pitch
+        pitch=pitch,
+        boundary="WordBoundary",
+        max_retries=4,
+        retry_delay=2.0
     )
 
     audio_buffer = bytearray()
@@ -138,12 +143,13 @@ async def synthesize_single_request(
     completed_words = 0
     last_percent = 0
 
-    # This is one full-text Edge TTS stream/request.
     async for message in communicate.stream():
         message_type = message.get("type")
 
         if message_type == "audio":
-            audio_buffer.extend(message.get("data", b""))
+            audio_data = message.get("data", b"")
+            if audio_data:
+                audio_buffer.extend(audio_data)
 
         elif message_type == "WordBoundary":
             offset_ms = int(message.get("offset", 0) / 10000)
@@ -162,11 +168,14 @@ async def synthesize_single_request(
 
     if not audio_buffer:
         raise RuntimeError(
-            "Edge TTS returned no audio. The full-text request did not produce audio."
+            "Microsoft Edge TTS finished the request but returned no audio. "
+            "Try another voice or a shorter text sample. If the problem "
+            "continues, the selected voice or hosting IP may be temporarily "
+            "unavailable on Microsoft's service."
         )
 
     if progress_callback:
-        # Keep the final 5% for downstream decoding/export/mixing stages.
+        # Keep the final 5% for decoding, exporting, and optional mixing.
         progress_callback(95)
 
     return bytes(audio_buffer), word_timings
