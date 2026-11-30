@@ -57,23 +57,54 @@ LANGUAGE_MAP = {
 }
 
 # ===========================================================
+# EXACT, SEQUENTIAL PROGRESS DISPLAY
+# ===========================================================
+def advance_progress(progress_bar, target_percent, last_percent, label, delay=0.015):
+    """Display every integer percentage in order instead of jumping over values."""
+    target_percent = max(last_percent, min(100, int(target_percent)))
+    for value in range(last_percent + 1, target_percent + 1):
+        progress_bar.progress(value, text=f"{label}: {value}%")
+        # Brief pause gives Streamlit's frontend time to paint each integer update.
+        time.sleep(delay)
+    return target_percent
+
+
+# ===========================================================
 # TEXT EXTRACTION
 # ===========================================================
-def extract_text(uploaded_file):
+def extract_text(uploaded_file, progress_callback=None):
     extension = uploaded_file.name.rsplit(".", 1)[-1].lower()
     if extension == "txt":
-        return uploaded_file.getvalue().decode("utf-8-sig", errors="replace")
+        raw_bytes = uploaded_file.getvalue()
+        text_value = raw_bytes.decode("utf-8-sig", errors="replace")
+        if progress_callback:
+            progress_callback(100)
+        return text_value
     if extension == "pdf":
         pages = []
         with pdfplumber.open(uploaded_file) as pdf:
+            total_pages = max(1, len(pdf.pages))
             for page_number, page in enumerate(pdf.pages, start=1):
                 page_text = page.extract_text()
                 if page_text:
                     pages.append(page_text)
+                if progress_callback:
+                    progress_callback(int(page_number * 100 / total_pages))
         return "\n\n".join(pages)
     if extension == "docx":
         document = Document(uploaded_file)
-        return "\n".join(paragraph.text for paragraph in document.paragraphs)
+        paragraphs = document.paragraphs
+        total_paragraphs = max(1, len(paragraphs))
+        extracted = []
+        for index, paragraph in enumerate(paragraphs, start=1):
+            extracted.append(paragraph.text)
+            if progress_callback:
+                progress_callback(int(index * 100 / total_paragraphs))
+        if not paragraphs and progress_callback:
+            progress_callback(100)
+        return "\n".join(extracted)
+    if progress_callback:
+        progress_callback(100)
     return ""
 
 
@@ -103,7 +134,7 @@ async def synthesize_single_request(
 
     audio_buffer = bytearray()
     word_timings = []
-    total_words = max(1, len(re.findall(r"\\S+", text)))
+    total_words = max(1, len(re.findall(r"\S+", text)))
     completed_words = 0
     last_percent = 0
 
@@ -135,7 +166,8 @@ async def synthesize_single_request(
         )
 
     if progress_callback:
-        progress_callback(100)
+        # Keep the final 5% for downstream decoding/export/mixing stages.
+        progress_callback(95)
 
     return bytes(audio_buffer), word_timings
 
@@ -222,7 +254,28 @@ with tab1:
         try:
             upload_signature = (uploaded_file.name, uploaded_file.size)
             if st.session_state.get("tab1_upload_signature") != upload_signature:
-                st.session_state["tab1_text"] = extract_text(uploaded_file)
+                extraction_status = st.empty()
+                extraction_progress = st.progress(0)
+                extraction_last = [0]
+
+                def update_extraction_progress(percent):
+                    extraction_last[0] = advance_progress(
+                        extraction_progress, percent, extraction_last[0], "Reading file"
+                    )
+
+                extraction_status.info(
+                    "File upload is complete. Extracting text and updating progress..."
+                )
+                st.session_state["tab1_text"] = extract_text(
+                    uploaded_file, progress_callback=update_extraction_progress
+                )
+                extraction_last[0] = advance_progress(
+                    extraction_progress, 100, extraction_last[0], "Reading file"
+                )
+                extraction_status.success("Text extracted successfully.")
+                time.sleep(0.25)
+                extraction_status.empty()
+                extraction_progress.empty()
                 st.session_state["tab1_upload_signature"] = upload_signature
         except Exception as error:
             st.error(f"Could not read the uploaded file: {type(error).__name__}: {error}")
@@ -320,8 +373,12 @@ with tab1:
                     progress = st.progress(0)
                     start_time = time.time()
                     try:
+                        quick_last_percent = [0]
+
                         def update_quick_progress(percent):
-                            progress.progress(percent, text=f"{percent}%")
+                            quick_last_percent[0] = advance_progress(
+                                progress, percent, quick_last_percent[0], "Generating audio"
+                            )
 
                         audio_bytes, _word_timings = asyncio.run(
                             synthesize_single_request(
@@ -332,7 +389,9 @@ with tab1:
                                 progress_callback=update_quick_progress
                             )
                         )
-                        progress.progress(100, text="100%")
+                        quick_last_percent[0] = advance_progress(
+                            progress, 100, quick_last_percent[0], "Audio ready"
+                        )
                         status.success("Audio created successfully.")
                         st.caption(f"⏱️ Generated in {time.time() - start_time:.1f} seconds")
                         st.audio(audio_bytes, format="audio/mp3")
@@ -398,6 +457,7 @@ with tab2:
             dialogue_segments = []
             status = st.empty()
             progress = st.progress(0)
+            dialogue_last_percent = [0]
             start_time = time.time()
             try:
                 async def build_dialogue():
@@ -427,7 +487,10 @@ with tab2:
                             overall_percent = min(99, int(estimated_done * 100 / total_words))
                             if overall_percent > last_dialogue_percent:
                                 last_dialogue_percent = overall_percent
-                                progress.progress(overall_percent, text=f"{overall_percent}%")
+                                dialogue_last_percent[0] = advance_progress(
+                                    progress, overall_percent, dialogue_last_percent[0],
+                                    f"Generating dialogue (line {line_index}/{total_lines})"
+                                )
 
                         line_audio_bytes, _line_word_timings = await synthesize_single_request(
                             spoken_text,
@@ -449,7 +512,9 @@ with tab2:
                     return output.getvalue()
 
                 combined_audio = asyncio.run(build_dialogue())
-                progress.progress(100, text="100%")
+                dialogue_last_percent[0] = advance_progress(
+                    progress, 100, dialogue_last_percent[0], "Dialogue audio ready"
+                )
                 status.success("Dialogue audio created successfully.")
                 st.caption(f"⏱️ Generated in {time.time() - start_time:.1f} seconds")
                 st.audio(combined_audio, format="audio/mp3")
@@ -501,13 +566,16 @@ with tab3:
                 source_text = re.sub(r"(?<!\n)\n(?!\n)", " ", source_text)
             status = st.empty()
             progress = st.progress(0)
+            audiobook_last_percent = [0]
             start_time = time.time()
             try:
                 if not source_text.strip():
                     raise ValueError("No readable text remained after text cleanup.")
 
                 def update_audiobook_progress(percent):
-                    progress.progress(percent, text=f"{percent}%")
+                    audiobook_last_percent[0] = advance_progress(
+                        progress, percent, audiobook_last_percent[0], "Generating audiobook"
+                    )
 
                 # One Edge TTS request for the complete audiobook text.
                 audiobook_audio_bytes, raw_word_timings = asyncio.run(
@@ -555,7 +623,9 @@ with tab3:
                     raise RuntimeError("MP3 export completed but produced an empty file.")
 
                 duration_ms = len(combined)
-                progress.progress(100, text="100%")
+                audiobook_last_percent[0] = advance_progress(
+                    progress, 100, audiobook_last_percent[0], "Audiobook ready"
+                )
                 status.success("Audiobook created successfully.")
                 st.caption(
                     f"⏱️ Generated in {time.time() - start_time:.1f} seconds | "
